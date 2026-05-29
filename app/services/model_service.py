@@ -366,116 +366,99 @@ class ModelService:
         
         return ". ".join(soup_parts)
     
+    @staticmethod
+    def _angular_distance_to_similarity(distance: float) -> float:
+        """Convert Annoy angular distance to cosine similarity (0.0 to 1.0)."""
+        similarity = 1.0 - (distance ** 2) / 2.0
+        return max(0.0, min(1.0, similarity))
+
+    @staticmethod
+    def _parse_genre_string(genre: str | None) -> List[str] | None:
+        """Parse comma-separated genre string into a list."""
+        if not genre or not genre.strip():
+            return None
+
+        genres = [part.strip() for part in genre.split(",") if part.strip()]
+        return genres or None
+
     def recommend(
         self,
-        tmdb_id: int,
-        top_k: int = 50,
-        # Cold Start fields
-        title: str | None = None,
-        overview: str | None = None,
-        genres: List[str] | None = None,
-        directors: List[str] | None = None,
-        studios: List[str] | None = None,
-        countries: List[str] | None = None,
+        synopsis: str,
+        genre: str | None = None,
         year: int | None = None,
-        keywords: List[str] | None = None,
-    ) -> List[dict]:
+        title: str | None = None,
+        top_k: int = 10,
+    ) -> dict:
         """
-        Get movie recommendations using Warm Start or Cold Start.
-        
-        Warm Start: If tmdb_id exists in movies_map, uses pre-computed embedding from Annoy.
-        Cold Start: If tmdb_id not found, builds metadata soup from payload and generates embedding on-the-fly.
-        
+        Get movie recommendations from a synopsis and optional metadata context.
+
         Args:
-            tmdb_id: TMDB movie ID
-            top_k: Number of recommendations to return (default: 50)
-            title: Movie title (required for Cold Start)
-            overview: Movie overview/synopsis (required for Cold Start)
-            genres: List of genres (required for Cold Start)
-            directors: List of directors (optional for Cold Start)
-            studios: List of studios (optional for Cold Start)
-            countries: List of countries (optional for Cold Start)
-            year: Release year (optional for Cold Start)
-            keywords: List of keywords (optional for Cold Start)
-            
+            synopsis: Movie synopsis/overview
+            genre: Optional comma-separated genres (e.g. "Horror, Mystery, Thriller")
+            year: Optional release year
+            title: Optional movie title
+            top_k: Number of recommendations to return (default: 10)
+
         Returns:
-            List of recommendation dictionaries with tmdb_id, title, year, poster_path, genres_list
+            Response dictionary with query, recommendations, and count
         """
         if not self.is_loaded:
             raise ValueError("Model not loaded")
-        
+
         if self.index is None:
             raise ValueError("Index not loaded")
-        
+
         if self.movies_map is None:
             raise ValueError("Movies map not loaded")
-        
-        # ============================================================
-        # WARM START vs COLD START
-        # ============================================================
-        query_embedding: np.ndarray | None = None
-        
-        # Check if tmdb_id exists in movies_map (Warm Start)
-        if self.tmdb_to_annoy and tmdb_id in self.tmdb_to_annoy:
-            # WARM START: Use pre-computed embedding from Annoy
-            annoy_id = self.tmdb_to_annoy[tmdb_id]
-            query_embedding = np.array(self.index.get_item_vector(annoy_id))
-        else:
-            # COLD START: Build metadata soup and generate embedding
-            if not overview or not overview.strip():
-                raise ValueError("overview is required for Cold Start (tmdb_id not found in movies_map)")
-            
-            # Build metadata soup in exact training format
-            soup = self.build_soup_from_payload(
-                title=title,
-                overview=overview,
-                genres=genres,
-                directors=directors,
-                studios=studios,
-                countries=countries,
-                year=year,
-                keywords=keywords,
-            )
-            
-            if not soup or len(soup.strip()) < 10:
-                raise ValueError("Metadata soup is too short. Provide at least overview.")
-            
-            # Generate embedding from soup
-            query_embedding = self._encode_text(soup)
-        
-        # ============================================================
-        # BUSCA VETORIAL (RETRIEVAL)
-        # ============================================================
+
+        if not synopsis or not synopsis.strip():
+            raise ValueError("synopsis is required")
+
+        soup = self.build_soup_from_payload(
+            title=title,
+            overview=synopsis,
+            genres=self._parse_genre_string(genre),
+            year=year,
+        )
+
+        if not soup or len(soup.strip()) < 10:
+            raise ValueError("synopsis must be at least 10 characters")
+
+        query_embedding = self._encode_text(soup)
+
         neighbors, distances = self.index.get_nns_by_vector(
             query_embedding.tolist(),
             n=top_k,
             include_distances=True,
         )
-        
-        # ============================================================
-        # ENRIQUECIMENTO DOS RESULTADOS
-        # ============================================================
+
         recommendations = []
-        for annoy_id in neighbors:
+        for annoy_id, distance in zip(neighbors, distances):
             if annoy_id not in self.movies_map:
                 continue
-            
+
             movie_info = self.movies_map[annoy_id]
             if not isinstance(movie_info, dict):
                 continue
-            
-            # Build response in required format
-            recommendation = {
-                "tmdb_id": int(movie_info.get("tmdb_id", 0)),
-                "title": str(movie_info.get("title", "")),
-                "year": str(movie_info.get("year", "")),
-                "poster_path": movie_info.get("poster_path"),
-                "genres_list": movie_info.get("genres_list", []),
-            }
-            
-            recommendations.append(recommendation)
-        
-        return recommendations
+
+            tmdb_id = movie_info.get("tmdb_id")
+            if tmdb_id is None:
+                continue
+
+            recommendations.append(
+                {
+                    "movie_id": int(tmdb_id),
+                    "similarity_score": self._angular_distance_to_similarity(distance),
+                    "title": movie_info.get("title"),
+                    "overview": movie_info.get("overview"),
+                }
+            )
+
+        return {
+            "query": soup,
+            "recommendations": recommendations,
+            "count": len(recommendations),
+        }
 
 
 # Global model service instance (will be set on startup)
